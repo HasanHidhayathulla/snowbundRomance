@@ -61,6 +61,7 @@ import {
 } from './models';
 import { ParticleSystem } from './particleSystem';
 import { SnowGridSystem } from './snowGrid';
+import { SnowTreadSystem } from './snowTreads';
 
 export interface ActiveQuestState {
   quest: SolsticeQuest;
@@ -149,6 +150,7 @@ export class SnowPlowGameEngine {
   // Game Subsystems
   private snowGrid!: SnowGridSystem;
   private particles!: ParticleSystem;
+  private snowTreads!: SnowTreadSystem;
 
   // Hero Vehicle
   private tractorGroup!: THREE.Group;
@@ -179,6 +181,7 @@ export class SnowPlowGameEngine {
   private isBoosting: boolean = false;
   private isPlowing: boolean = false;
   private driftTrailDistAcc: number = 0;
+  private snowTreadDistAcc: number = 0.4;
 
   // Input State
   private keysHeld: Record<string, boolean> = {};
@@ -390,6 +393,7 @@ export class SnowPlowGameEngine {
     // 3. Subsystems
     this.snowGrid = new SnowGridSystem(this.scene);
     this.particles = new ParticleSystem(this.scene);
+    this.snowTreads = new SnowTreadSystem(this.scene, this.renderer.capabilities.getMaxAnisotropy());
 
     // Load persistent progress if available
     const saved = loadGameProgress();
@@ -1375,7 +1379,9 @@ export class SnowPlowGameEngine {
 
     this.snowGrid.resetSnow();
     this.particles.clearDriftBoostTrails();
+    this.snowTreads.clear();
     this.driftTrailDistAcc = 0;
+    this.snowTreadDistAcc = 0.4;
     this.initWorldEntities();
     this.buildDailyGuideMeshes();
     this.saveProgressState();
@@ -1692,6 +1698,26 @@ export class SnowPlowGameEngine {
       this.posZ + Math.cos(this.heading) * 0.8 + 0.8,
       this.isBoosting
     );
+
+    // 2.75 Lingering & Gradually Settling 4-Wheel Snow Tread Marks
+    this.snowTreads.update(dt, cond.snowAccumulationRate);
+    if (Math.abs(this.speed) > 0.25) {
+      this.snowTreadDistAcc += Math.abs(this.speed) * dt;
+      if (this.snowTreadDistAcc >= 0.4) {
+        this.snowTreadDistAcc = 0;
+        this.snowTreads.stampVehicleTracks(
+          this.posX,
+          this.posZ,
+          this.heading,
+          this.steerAngle,
+          this.selectedDecalId,
+          this.currentLevel.theme.snowTintHex,
+          (wx, wz) => this.snowGrid.getSnowDepthAt(wx, wz)
+        );
+      }
+    } else {
+      this.snowTreadDistAcc = 0.4;
+    }
 
     // 2.8 Heart-Shaped & Sparkling Tread Trail during Boost / Drift Boost
     if (this.isBoosting && Math.abs(this.speed) > 1.0) {
@@ -2239,7 +2265,9 @@ export class SnowPlowGameEngine {
     // Replenish fresh snow blanket & mathematical depth grid
     this.snowGrid.resetSnow();
     this.particles.clearDriftBoostTrails();
+    this.snowTreads.clear();
     this.driftTrailDistAcc = 0;
+    this.snowTreadDistAcc = 0.4;
 
     // Reset landmarks & gifts (restore original coordinates for magnet-pulled gifts)
     this.landmarks.forEach((l) => {
@@ -2276,6 +2304,7 @@ export class SnowPlowGameEngine {
 
     this.snowGrid.dispose();
     this.particles.dispose();
+    this.snowTreads.dispose();
     this.renderer.dispose();
     synthAudio.stopAmbientMusic();
 

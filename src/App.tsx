@@ -5,8 +5,10 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { synthAudio } from './audio/synthAudio';
+import { DailyChallengeModal } from './components/DailyChallengeModal';
 import { DispatchRadioModal } from './components/DispatchRadioModal';
 import { GameHUD } from './components/GameHUD';
+import { LevelSelectModal } from './components/LevelSelectModal';
 import { PauseModal } from './components/PauseModal';
 import { PhotoModeModal } from './components/PhotoModeModal';
 import { ScrapbookModal } from './components/ScrapbookModal';
@@ -17,7 +19,7 @@ import { VictoryModal } from './components/VictoryModal';
 import { WeatherFestivalModal } from './components/WeatherFestivalModal';
 import { ACHIEVEMENTS, LANDMARKS, ROMANTIC_GIFTS } from './game/constants';
 import { WinterPassModal } from './components/WinterPassModal';
-import { ACHIEVEMENTS, LANDMARKS, ROMANTIC_GIFTS, WEATHER_CONDITIONS } from './game/constants';
+import { ACHIEVEMENTS, LANDMARKS, LEVEL_MAPS, ROMANTIC_GIFTS, WEATHER_CONDITIONS, getDailyChallengeForDate } from './game/constants';
 import { SnowPlowGameEngine, type GameHUDStats } from './game/engine';
 import {
   clearGameData,
@@ -46,6 +48,7 @@ export default function App() {
     comboLevel: 1,
     comboMultiplier: 1.0,
     comboTitle: 'Cozy Flurry',
+    comboClipTitle: null,
     comboTimerProgress: 0,
     boostPercent: 100,
     speedKmh: 0,
@@ -87,13 +90,43 @@ export default function App() {
     winterPassLevel: 0,
     claimedPassTierIds: [],
     unclaimedPassRewardsCount: 0,
+    dailyChallenge: (() => {
+      const initial = getDailyChallengeForDate();
+      const steps =
+        initial.challenge.category === 'snow_pattern' && initial.challenge.patternPoints
+          ? initial.challenge.patternPoints.map((pt) => ({ ...pt, completed: false }))
+          : (initial.challenge.requiredLandmarkIds || [])
+              .map((id) => LANDMARKS.find((l) => l.id === id))
+              .filter((l): l is NonNullable<typeof l> => Boolean(l))
+              .map((l) => ({ id: l.id, label: l.name, x: l.x, z: l.z, completed: false }));
+      return {
+        challenge: initial.challenge,
+        dayKey: initial.dayKey,
+        msUntilReset: initial.msUntilReset,
+        steps,
+        completedCount: 0,
+        totalCount: steps.length,
+        completed: false,
+      };
+    })(),
+    currentLevel: LEVEL_MAPS[0],
+    unlockedLevelIds: ['valentine-valley'],
+    completedLevelIds: [],
+    availableQuests: LEVEL_MAPS[0].quests,
   });
+
+  const returnStateRef = useRef<'TITLE' | 'PLAYING'>('TITLE');
 
   useEffect(() => {
     if (!canvasMountRef.current) return;
 
     // Initialize 3D Engine once inside isolated container
     const engine = new SnowPlowGameEngine(canvasMountRef.current, (newStats) => {
+      if (newStats.gameState === 'TITLE') {
+        returnStateRef.current = 'TITLE';
+      } else if (newStats.gameState === 'PLAYING') {
+        returnStateRef.current = 'PLAYING';
+      }
       setStats(newStats);
       if (newStats.comboMultiplier > highestCombo) {
         setHighestCombo(newStats.comboMultiplier);
@@ -108,10 +141,18 @@ export default function App() {
     };
   }, []);
 
-  const handleStartGame = () => {
-    if (engineRef.current) {
-      engineRef.current.startGame();
+  const getEngine = (action: string): SnowPlowGameEngine | null => {
+    if (!engineRef.current) {
+      console.warn(`[Snowbound Hearts] Cannot run "${action}": game engine is not initialized yet.`);
+      return null;
     }
+    return engineRef.current;
+  };
+
+  const handleStartGame = () => {
+    const engine = getEngine('handleStartGame');
+    if (!engine) return;
+    engine.startGame();
   };
 
   // Apply loaded audio settings on mount
@@ -130,18 +171,23 @@ export default function App() {
     if (newVals.musicVolume !== undefined) synthAudio.setMusicVolume(newVals.musicVolume);
     if (newVals.sfxVolume !== undefined) synthAudio.setSfxVolume(newVals.sfxVolume);
     if (newVals.isMuted !== undefined) synthAudio.setMute(newVals.isMuted);
-    if (newVals.radioStationId !== undefined && engineRef.current) {
-      engineRef.current.setRadioStation(newVals.radioStationId);
-    }
-    if (newVals.atmosphere !== undefined && engineRef.current) {
-      engineRef.current.applyAtmosphere(newVals.atmosphere);
+
+    if (newVals.radioStationId !== undefined || newVals.atmosphere !== undefined) {
+      const engine = getEngine('handleUpdateSettings');
+      if (!engine) return;
+      if (newVals.radioStationId !== undefined) {
+        engine.setRadioStation(newVals.radioStationId);
+      }
+      if (newVals.atmosphere !== undefined) {
+        engine.applyAtmosphere(newVals.atmosphere);
+      }
     }
   };
 
   const handleOpenDispatchRadio = () => {
-    if (engineRef.current) {
-      engineRef.current.setGameState('DISPATCH_RADIO');
-    }
+    const engine = getEngine('handleOpenDispatchRadio');
+    if (!engine) return;
+    engine.setGameState('DISPATCH_RADIO');
   };
 
   const handleOpenObservatory = () => {
@@ -155,51 +201,81 @@ export default function App() {
     if (engineRef.current) {
       engineRef.current.triggerSolsticeCeremony(ceremonyId);
   const handleOpenWinterPass = () => {
-    if (engineRef.current) {
-      engineRef.current.setGameState('WINTER_PASS');
-    }
+    const engine = getEngine('handleOpenWinterPass');
+    if (!engine) return;
+    engine.setGameState('WINTER_PASS');
+  };
+
+  const handleOpenDailyChallenge = () => {
+    const engine = getEngine('handleOpenDailyChallenge');
+    if (!engine) return;
+    engine.setGameState('DAILY_CHALLENGE');
+  };
+
+  const handleOpenLevelSelect = () => {
+    const engine = getEngine('handleOpenLevelSelect');
+    if (!engine) return;
+    engine.setGameState('LEVEL_SELECT');
+  };
+
+  const handleSelectLevel = (levelId: string) => {
+    const engine = getEngine('handleSelectLevel');
+    if (!engine) return;
+    engine.selectLevel(levelId);
+  };
+
+  const handleUnlockLevel = (levelId: string) => {
+    const engine = getEngine('handleUnlockLevel');
+    if (!engine) return;
+    engine.unlockLevel(levelId);
+  };
+
+  const handleNextLevel = () => {
+    const engine = getEngine('handleNextLevel');
+    if (!engine) return;
+    engine.advanceToNextLevel();
   };
 
   const handleClaimPassTierReward = (tierLevel: number) => {
-    if (engineRef.current) {
-      engineRef.current.claimPassTierReward(tierLevel);
-    }
+    const engine = getEngine('handleClaimPassTierReward');
+    if (!engine) return;
+    engine.claimPassTierReward(tierLevel);
   };
 
   const handleSelectRadioStation = (stationId: string) => {
-    if (engineRef.current) {
-      engineRef.current.setRadioStation(stationId);
-    }
+    const engine = getEngine('handleSelectRadioStation');
+    if (!engine) return;
+    engine.setRadioStation(stationId);
   };
 
   const handleCycleRadio = () => {
-    if (engineRef.current) {
-      engineRef.current.cycleRadioStation();
-    }
+    const engine = getEngine('handleCycleRadio');
+    if (!engine) return;
+    engine.cycleRadioStation();
   };
 
   const handleStartQuest = (questId: string) => {
-    if (engineRef.current) {
-      engineRef.current.startQuest(questId);
-    }
+    const engine = getEngine('handleStartQuest');
+    if (!engine) return;
+    engine.startQuest(questId);
   };
 
   const handleCancelQuest = () => {
-    if (engineRef.current) {
-      engineRef.current.cancelQuest();
-    }
+    const engine = getEngine('handleCancelQuest');
+    if (!engine) return;
+    engine.cancelQuest();
   };
 
   const handleSelectPaint = (paintId: string) => {
-    if (engineRef.current) {
-      engineRef.current.purchasePaint(paintId);
-    }
+    const engine = getEngine('handleSelectPaint');
+    if (!engine) return;
+    engine.purchasePaint(paintId);
   };
 
   const handleSelectDecal = (decalId: string) => {
-    if (engineRef.current) {
-      engineRef.current.purchaseDecal(decalId);
-    }
+    const engine = getEngine('handleSelectDecal');
+    if (!engine) return;
+    engine.purchaseDecal(decalId);
   };
 
   const handleToggleMute = () => {
@@ -213,72 +289,104 @@ export default function App() {
   };
 
   const handleOpenWorkshop = () => {
-    if (engineRef.current) {
-      engineRef.current.setGameState('GARAGE');
-    }
+    const engine = getEngine('handleOpenWorkshop');
+    if (!engine) return;
+    engine.setGameState('GARAGE');
   };
 
   const handleOpenScrapbook = () => {
-    if (engineRef.current) {
-      engineRef.current.setGameState('SCRAPBOOK');
-    }
+    const engine = getEngine('handleOpenScrapbook');
+    if (!engine) return;
+    engine.setGameState('SCRAPBOOK');
   };
 
   const handleOpenPhotoMode = () => {
-    if (engineRef.current) {
-      engineRef.current.setGameState('PHOTO');
-    }
+    const engine = getEngine('handleOpenPhotoMode');
+    if (!engine) return;
+    engine.setGameState('PHOTO');
   };
 
   const handleCapturePostcard = async (filterId: string, stampId: string, caption: string) => {
-    if (engineRef.current) {
-      return engineRef.current.capturePostcard(filterId, stampId, caption);
-    }
-    return '';
+    const engine = getEngine('handleCapturePostcard');
+    if (!engine) return '';
+    return engine.capturePostcard(filterId, stampId, caption);
   };
 
   const handleOpenSettings = () => {
-    if (engineRef.current) {
-      engineRef.current.setGameState('SETTINGS');
-    }
+    const engine = getEngine('handleOpenSettings');
+    if (!engine) return;
+    engine.setGameState('SETTINGS');
   };
 
   const handlePause = () => {
-    if (engineRef.current) {
-      engineRef.current.setGameState('PAUSED');
-    }
+    const engine = getEngine('handlePause');
+    if (!engine) return;
+    engine.setGameState('PAUSED');
   };
 
   const handleResume = () => {
-    if (engineRef.current) {
-      engineRef.current.setGameState('PLAYING');
-    }
+    const engine = getEngine('handleResume');
+    if (!engine) return;
+    engine.setGameState('PLAYING');
+  };
+
+  const handleReturnToTitle = () => {
+    const engine = getEngine('handleReturnToTitle');
+    if (!engine) return;
+    engine.setGameState('TITLE');
+  };
+
+  const handleContinueFreeRoam = () => {
+    const engine = getEngine('handleContinueFreeRoam');
+    if (!engine) return;
+    engine.continueFreeRoam();
   };
 
   const handleBuyUpgrade = (upgradeId: string) => {
-    if (engineRef.current) {
-      engineRef.current.purchaseUpgrade(upgradeId);
-    }
+    const engine = getEngine('handleBuyUpgrade');
+    if (!engine) return;
+    engine.purchaseUpgrade(upgradeId);
   };
 
   const handleRestart = () => {
-    if (engineRef.current) {
-      engineRef.current.resetGame();
-    }
+    const engine = getEngine('handleRestart');
+    if (!engine) return;
+    engine.resetGame();
   };
 
   const handleResetProgress = () => {
     clearGameData();
     setHighestCombo(1);
-    if (engineRef.current) {
-      engineRef.current.resetGame();
-    }
+    const engine = getEngine('handleResetProgress');
+    if (!engine) return;
+    engine.resetGame();
   };
 
   const handleVirtualInput = (throttle: number, steer: number, boost: boolean) => {
-    if (engineRef.current) {
-      engineRef.current.setVirtualInput(throttle, steer, boost);
+    const engine = getEngine('handleVirtualInput');
+    if (!engine) return;
+    engine.setVirtualInput(throttle, steer, boost);
+  };
+
+  const getWeatherOverlayClass = (): string => {
+    const weatherId = stats.weather.id;
+    const isGoldenSky = stats.atmosphere === 'golden';
+
+    if (weatherId === 'heavy_blizzard') {
+      return 'bg-sky-900/25 shadow-[inset_0_0_120px_rgba(125,211,252,0.28)]';
     }
+    if (weatherId === 'clear_aurora') {
+      return isGoldenSky
+        ? 'bg-amber-400/15 shadow-[inset_0_0_100px_rgba(251,191,36,0.24)]'
+        : 'bg-emerald-500/10 shadow-[inset_0_0_110px_rgba(52,211,153,0.18)]';
+    }
+    if (weatherId === 'starlight_freeze') {
+      return 'bg-indigo-950/20 shadow-[inset_0_0_110px_rgba(167,139,250,0.2)]';
+    }
+    // gentle_flurry
+    return isGoldenSky
+      ? 'bg-amber-400/10 shadow-[inset_0_0_90px_rgba(251,191,36,0.18)]'
+      : 'bg-cyan-500/8 shadow-[inset_0_0_90px_rgba(56,189,248,0.14)]';
   };
 
   return (
@@ -290,14 +398,24 @@ export default function App() {
         style={{ touchAction: 'none' }}
       />
 
+      {/* 1.5 Weather-Reactive Atmospheric Tint Overlay */}
+      <div
+        aria-hidden="true"
+        className={`absolute inset-0 pointer-events-none transition-all duration-1000 ${getWeatherOverlayClass()}`}
+      />
+
       {/* 2. Title Screen Overlay */}
       {stats.gameState === 'TITLE' && (
         <TitleScreen
+          currentLevelNumber={stats.currentLevel.number}
+          currentLevelName={stats.currentLevel.name}
           onStart={handleStartGame}
           isMuted={settings.isMuted}
           onToggleMute={handleToggleMute}
+          onOpenLevelSelect={handleOpenLevelSelect}
           onOpenDispatchRadio={handleOpenDispatchRadio}
           onOpenWinterPass={handleOpenWinterPass}
+          onOpenDailyChallenge={handleOpenDailyChallenge}
           onOpenScrapbook={handleOpenScrapbook}
           onOpenSettings={handleOpenSettings}
         />
@@ -313,6 +431,8 @@ export default function App() {
           onOpenDispatchRadio={handleOpenDispatchRadio}
           onOpenObservatory={handleOpenObservatory}
           onOpenWinterPass={handleOpenWinterPass}
+          onOpenDailyChallenge={handleOpenDailyChallenge}
+          onOpenLevelSelect={handleOpenLevelSelect}
           onOpenSettings={handleOpenSettings}
           onPause={handlePause}
           onCycleRadio={handleCycleRadio}
@@ -330,6 +450,7 @@ export default function App() {
           activeQuest={stats.activeQuest}
           completedQuestIds={stats.completedQuestIds}
           loveLetters={stats.loveLetters}
+          quests={stats.availableQuests}
           onSelectRadioStation={handleSelectRadioStation}
           onStartQuest={handleStartQuest}
           onCancelQuest={handleCancelQuest}
@@ -372,9 +493,11 @@ export default function App() {
         <PauseModal
           onResume={handleResume}
           onRestart={handleRestart}
+          onOpenLevelSelect={handleOpenLevelSelect}
           onOpenWorkshop={handleOpenWorkshop}
           onOpenDispatchRadio={handleOpenDispatchRadio}
           onOpenWinterPass={handleOpenWinterPass}
+          onOpenDailyChallenge={handleOpenDailyChallenge}
           onOpenScrapbook={handleOpenScrapbook}
           onOpenPhotoMode={handleOpenPhotoMode}
           onOpenSettings={handleOpenSettings}
@@ -405,6 +528,31 @@ export default function App() {
         />
       )}
 
+      {/* 3.9 Daily Romantic Challenge Modal */}
+      {stats.gameState === 'DAILY_CHALLENGE' && (
+        <DailyChallengeModal
+          dailyChallenge={stats.dailyChallenge}
+          playerX={stats.playerX}
+          playerZ={stats.playerZ}
+          onClose={returnStateRef.current === 'PLAYING' ? handleResume : handleReturnToTitle}
+        />
+      )}
+
+      {/* 3.10 Levels & Topographic Maps Modal */}
+      {stats.gameState === 'LEVEL_SELECT' && (
+        <LevelSelectModal
+          currentLevelId={stats.currentLevel.id}
+          unlockedLevelIds={stats.unlockedLevelIds}
+          completedLevelIds={stats.completedLevelIds}
+          loveLetters={stats.loveLetters}
+          playerX={stats.playerX}
+          playerZ={stats.playerZ}
+          onSelectLevel={handleSelectLevel}
+          onUnlockLevel={handleUnlockLevel}
+          onClose={returnStateRef.current === 'PLAYING' ? handleResume : handleReturnToTitle}
+        />
+      )}
+
       {/* 7. Solstice Scrapbook (Heart Log & Album) Modal */}
       {stats.gameState === 'SCRAPBOOK' && (
         <ScrapbookModal
@@ -413,13 +561,10 @@ export default function App() {
           unlockedAchievementIds={stats.unlockedAchievementIds}
           highestCombo={highestCombo}
           totalLetters={stats.loveLetters}
-          onClose={stats.snowClearedPercent > 0 ? handleResume : () => engineRef.current?.setGameState('TITLE')}
+          onClose={stats.snowClearedPercent > 0 ? handleResume : handleReturnToTitle}
           onOpenPhotoMode={handleOpenPhotoMode}
         />
       )}
-
-      {/* 7. Solstice Postcard Photo Mode Modal */}
-      {/* 8. Solstice Postcard Photo Mode Modal */}
 
       {/* 8. Settings Modal */}
       {stats.gameState === 'SETTINGS' && (
@@ -427,21 +572,30 @@ export default function App() {
           settings={settings}
           onUpdateSettings={handleUpdateSettings}
           onResetProgress={handleResetProgress}
-          onClose={stats.snowClearedPercent > 0 ? handleResume : () => engineRef.current?.setGameState('TITLE')}
+          onClose={stats.snowClearedPercent > 0 ? handleResume : handleReturnToTitle}
         />
       )}
 
       {/* 6. Victory Modal */}
-      {stats.gameState === 'VICTORY' && (
-        <VictoryModal
-          snowClearedPercent={stats.snowClearedPercent}
-          loveLetters={stats.loveLetters}
-          giftsFound={stats.giftsFound}
-          totalGifts={stats.totalGifts}
-          onContinue={handleResume}
-          onRestart={handleRestart}
-        />
-      )}
+      {stats.gameState === 'VICTORY' && (() => {
+        const curIdx = LEVEL_MAPS.findIndex((l) => l.id === stats.currentLevel.id);
+        const nextLevel = curIdx >= 0 && curIdx + 1 < LEVEL_MAPS.length ? LEVEL_MAPS[curIdx + 1] : null;
+        return (
+          <VictoryModal
+            levelNumber={stats.currentLevel.number}
+            levelName={stats.currentLevel.name}
+            nextLevelName={nextLevel ? nextLevel.name : null}
+            snowClearedPercent={stats.snowClearedPercent}
+            loveLetters={stats.loveLetters}
+            giftsFound={stats.giftsFound}
+            totalGifts={stats.totalGifts}
+            onNextLevel={nextLevel ? handleNextLevel : undefined}
+            onOpenLevelSelect={handleOpenLevelSelect}
+            onContinue={handleContinueFreeRoam}
+            onRestart={handleRestart}
+          />
+        );
+      })()}
     </div>
   );
 }

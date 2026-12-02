@@ -9,7 +9,9 @@ import {
   AlertCircle,
   Award,
   BookOpen,
+  CalendarHeart,
   Camera,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -19,6 +21,7 @@ import {
   Heart,
   Landmark,
   Mail,
+  Map as MapIcon,
   Moon,
   Music,
   Pause,
@@ -45,6 +48,8 @@ interface GameHUDProps {
   onOpenDispatchRadio: () => void;
   onOpenObservatory: () => void;
   onOpenWinterPass: () => void;
+  onOpenDailyChallenge: () => void;
+  onOpenLevelSelect: () => void;
   onOpenSettings: () => void;
   onPause: () => void;
   onCycleRadio: () => void;
@@ -62,6 +67,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onOpenDispatchRadio,
   onOpenObservatory,
   onOpenWinterPass,
+  onOpenDailyChallenge,
+  onOpenLevelSelect,
   onOpenSettings,
   onPause,
   onCycleRadio,
@@ -94,8 +101,23 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     <div className="absolute inset-0 pointer-events-none select-none flex flex-col justify-between p-4 overflow-hidden">
       {/* 1. TOP PERIMETER STATUS CLUSTER */}
       <div className="w-full flex items-start justify-between gap-4 pointer-events-auto">
-        {/* Top-Left: Snow Clearance & Village Milestones */}
+        {/* Top-Left: Level Badge, Snow Clearance & Village Milestones */}
         <div className="flex flex-col gap-2">
+          {/* Active Level & Map Selector Badge */}
+          <button
+            type="button"
+            onClick={onOpenLevelSelect}
+            className="flex items-center justify-between gap-3 px-3 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-cyan-500/40 text-xs font-semibold text-cyan-200 shadow-md transition-colors cursor-pointer"
+            title="Switch Level & Topographic Map (M)"
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <MapIcon className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span className="font-mono text-cyan-300">L{stats.currentLevel.number}</span>
+              <span className="text-white truncate max-w-[140px]">{stats.currentLevel.name}</span>
+            </span>
+            <span className="font-mono text-[10px] text-slate-400 shrink-0">[M]</span>
+          </button>
+
           {/* Snow Cleared Progress Card */}
           <div className="px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-800 text-slate-100 shadow-md">
             <div className="flex items-center justify-between gap-4 text-xs font-semibold mb-1.5">
@@ -197,6 +219,40 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
             </div>
           )}
+
+          {/* Daily Romantic Challenge Tracker Card */}
+          <button
+            type="button"
+            onClick={onOpenDailyChallenge}
+            className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-3 shadow-md cursor-pointer transition-colors text-left ${
+              stats.dailyChallenge.completed
+                ? 'bg-emerald-950/90 border-emerald-700/60 text-emerald-200 hover:border-emerald-500'
+                : 'bg-slate-900/90 border-rose-500/40 text-rose-200 hover:border-rose-400'
+            }`}
+            title="Open Daily Romantic Challenge (C)"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {stats.dailyChallenge.completed ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : (
+                <CalendarHeart className="w-4 h-4 text-rose-400 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="font-bold text-white truncate max-w-[165px]">
+                  {stats.dailyChallenge.challenge.title}
+                </div>
+                <div className="text-[10px] text-slate-400 flex items-center gap-1.5">
+                  <span>Daily 24h</span>
+                  <span>·</span>
+                  <span className="text-amber-300 font-mono">+{stats.dailyChallenge.challenge.rewardLetters}</span>
+                  <span className="text-slate-500 font-mono">[C]</span>
+                </div>
+              </div>
+            </div>
+            <div className="px-2 py-0.5 rounded bg-slate-950/80 font-mono tabular-nums font-bold text-[11px] text-rose-300 shrink-0">
+              {stats.dailyChallenge.completedCount}/{stats.dailyChallenge.totalCount}
+            </div>
+          </button>
         </div>
 
         {/* Top-Center: Romantic Combo Multiplier Badge */}
@@ -233,6 +289,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     backgroundColor: comboInfo.color,
                   }}
                 />
+              </div>
+            )}
+
+            {/* High-combo audio clip whisper */}
+            {stats.comboClipTitle && (
+              <div
+                className="flex items-center justify-center gap-1 mt-1 text-[10px] font-semibold tracking-wide"
+                style={{ color: comboInfo.color }}
+              >
+                <Music className="w-3 h-3 shrink-0" />
+                <span>♪ {stats.comboClipTitle}</span>
               </div>
             )}
           </div>
@@ -394,6 +461,18 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   }
                 : null
             }
+            dailyTargets={
+              stats.dailyChallenge.completed
+                ? []
+                : stats.dailyChallenge.steps.map((s) => ({
+                    id: s.id,
+                    x: s.x,
+                    z: s.z,
+                    completed: s.completed,
+                  }))
+            }
+            mapFeatures={stats.currentLevel.mapFeatures}
+            levelName={stats.currentLevel.name}
           />
         </div>
       )}
@@ -520,6 +599,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               <span>B Pass</span>
               <span>·</span>
               <span>P Photo</span>
+              <span>·</span>
+              <span>C Daily</span>
+              <span>·</span>
+              <span>M Maps</span>
               <span>·</span>
               <span>G Atelier</span>
               <span>·</span>

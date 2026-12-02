@@ -11,6 +11,7 @@ import {
   ACHIEVEMENTS,
   COMBO_LEVELS,
   LANDMARKS,
+  LEVEL_MAPS,
   RADIO_STATIONS,
   ROMANTIC_GIFTS,
   SOLSTICE_CEREMONIES,
@@ -21,8 +22,12 @@ import {
   WEATHER_CONDITIONS,
   WINTER_PASS_TIERS,
   WORLD_SIZE,
+  getDailyChallengeForDate,
+  getUtcDayKey,
+  type DailyRomanticChallenge,
   type GameState,
   type Landmark,
+  type LevelMapConfig,
   type RadioStation,
   type RomanticGift,
   type SolsticeFestivalCeremony,
@@ -44,21 +49,45 @@ import {
   createChalet,
   createCollectibleGift,
   createCoupleModel,
+  createCrystalSpireCluster,
   createGazebo,
   createGrandSolsticeTree,
   createHeartPlowTractor,
+  createLighthouse,
+  createMarbleFountain,
+  createObservatoryDome,
   createSnowman,
   createSnowPine,
   createStreetlamp,
+  materials,
 } from './models';
 import { ParticleSystem } from './particleSystem';
 import { SnowGridSystem } from './snowGrid';
+import { SnowTreadSystem } from './snowTreads';
 
 export interface ActiveQuestState {
   quest: SolsticeQuest;
   remainingSec: number;
   distanceToTarget: number;
   progressPercent: number;
+}
+
+export interface DailyChallengeStep {
+  id: string;
+  label: string;
+  x: number;
+  z: number;
+  completed: boolean;
+}
+
+export interface DailyChallengeStatus {
+  challenge: DailyRomanticChallenge;
+  dayKey: string;
+  msUntilReset: number;
+  steps: DailyChallengeStep[];
+  completedCount: number;
+  totalCount: number;
+  completed: boolean;
 }
 
 export interface GameHUDStats {
@@ -68,6 +97,7 @@ export interface GameHUDStats {
   comboLevel: number;
   comboMultiplier: number;
   comboTitle: string;
+  comboClipTitle: string | null;
   comboTimerProgress: number; // 0 to 1
   boostPercent: number;
   speedKmh: number;
@@ -103,6 +133,11 @@ export interface GameHUDStats {
   winterPassLevel: number;
   claimedPassTierIds: number[];
   unclaimedPassRewardsCount: number;
+  dailyChallenge: DailyChallengeStatus;
+  currentLevel: LevelMapConfig;
+  unlockedLevelIds: string[];
+  completedLevelIds: string[];
+  availableQuests: SolsticeQuest[];
 }
 
 import {
@@ -122,6 +157,7 @@ export class SnowPlowGameEngine {
   // Game Subsystems
   private snowGrid!: SnowGridSystem;
   private particles!: ParticleSystem;
+  private snowTreads!: SnowTreadSystem;
 
   // Hero Vehicle
   private tractorGroup!: THREE.Group;
@@ -134,6 +170,7 @@ export class SnowPlowGameEngine {
   private tractorBodyMesh!: THREE.Mesh;
   private tractorRoofMesh!: THREE.Mesh;
   private tractorEmblemMesh!: THREE.Mesh;
+  private comboFlashLight!: THREE.PointLight;
 
   // Lighting References for Atmosphere
   private hemiLight!: THREE.HemisphereLight;
@@ -150,6 +187,8 @@ export class SnowPlowGameEngine {
   private boostFuel: number = 100;
   private isBoosting: boolean = false;
   private isPlowing: boolean = false;
+  private driftTrailDistAcc: number = 0;
+  private snowTreadDistAcc: number = 0.4;
 
   // Input State
   private keysHeld: Record<string, boolean> = {};
@@ -160,6 +199,9 @@ export class SnowPlowGameEngine {
   // Combo & Progression State
   private comboLevel: number = 1;
   private comboTimer: number = 0;
+  private comboClipTitle: string | null = null;
+  private comboClipTimer: number = 0;
+  private comboEncoreCount: number = 0;
   private snowClearedAccumulator: number = 0;
   private snowClearedPercent: number = 0;
   private loveLetters: number = 20;
@@ -195,6 +237,21 @@ export class SnowPlowGameEngine {
   private claimedPassTierIds: number[] = [];
   private blizzardContinuousTimer: number = 0;
 
+  // Daily Romantic Challenge State (rotates every 24h UTC)
+  private dailyChallenge!: DailyRomanticChallenge;
+  private dailyDayKey: string = '';
+  private dailyCompletedStepIds: string[] = [];
+  private dailyCompleted: boolean = false;
+  private dailyGuideGroup!: THREE.Group;
+  private dailyStepMeshes: Map<string, THREE.Group> = new Map();
+  private dailySyncTimer: number = 0;
+
+  // Level & Map Progression
+  private currentLevel: LevelMapConfig = LEVEL_MAPS[0];
+  private unlockedLevelIds: string[] = ['valentine-valley'];
+  private completedLevelIds: string[] = [];
+  private worldGroup: THREE.Group = new THREE.Group();
+
   // World Elements
   private landmarks: Landmark[] = [];
   private landmarkMeshes: Map<string, THREE.Group> = new Map();
@@ -216,6 +273,7 @@ export class SnowPlowGameEngine {
 
   // Active Game State
   private gameState: GameState = 'TITLE';
+  private hasTriggeredVictory: boolean = false;
 
   constructor(container: HTMLElement, onHUDUpdate?: (stats: GameHUDStats) => void) {
     this.container = container;
@@ -227,11 +285,29 @@ export class SnowPlowGameEngine {
     this.upgrades = { ...this.upgrades, ...saved.upgrades };
     this.unlockedAchievementIds = [...(saved.unlockedAchievementIds || [])];
 
+    // Load level progression
+    this.unlockedLevelIds =
+      saved.unlockedLevelIds && saved.unlockedLevelIds.length > 0
+        ? [...new Set(['valentine-valley', ...saved.unlockedLevelIds])]
+        : ['valentine-valley'];
+    this.completedLevelIds = [...(saved.completedLevelIds || [])];
+    const savedLevel = LEVEL_MAPS.find((l) => l.id === saved.currentLevelId);
+    if (savedLevel && this.unlockedLevelIds.includes(savedLevel.id)) {
+      this.currentLevel = savedLevel;
+    } else {
+      this.currentLevel = LEVEL_MAPS[0];
+    }
+
     // Load saved settings
     const settings = loadGameSettings();
     this.atmosphere = settings.atmosphere || 'twilight';
     this.radioStationId = settings.radioStationId || 'val-classic';
-    this.completedQuestIds = saved.completedQuestIds || [];
+    const levelSave = saved.levelProgress?.[this.currentLevel.id];
+    this.completedQuestIds = levelSave
+      ? [...(levelSave.completedQuestIds || [])]
+      : this.currentLevel.id === 'valentine-valley'
+      ? [...(saved.completedQuestIds || [])]
+      : [];
     this.unlockedPaintIds = saved.unlockedPaintIds || ['crimson'];
     this.selectedPaintId = saved.selectedPaintId || 'crimson';
     this.unlockedDecalIds = saved.unlockedDecalIds || ['heart'];
@@ -243,7 +319,9 @@ export class SnowPlowGameEngine {
     this.initScene();
     this.applyAtmosphere(this.atmosphere);
     this.initWorldEntities();
+    this.initDailyChallenge();
     this.setupEventListeners();
+    this.pushHUDUpdate();
     this.startLoop();
   }
 
@@ -328,6 +406,7 @@ export class SnowPlowGameEngine {
     // 3. Subsystems
     this.snowGrid = new SnowGridSystem(this.scene);
     this.particles = new ParticleSystem(this.scene);
+    this.snowTreads = new SnowTreadSystem(this.scene, this.renderer.capabilities.getMaxAnisotropy());
 
     // Load persistent progress if available
     const saved = loadGameProgress();
@@ -353,10 +432,14 @@ export class SnowPlowGameEngine {
     this.tractorEmblemMesh = tractorData.emblemMesh;
 
     this.tractorGroup.position.set(0, 0, 0);
+    this.comboFlashLight = new THREE.PointLight(0xf472b6, 0, 14, 1.6);
+    this.comboFlashLight.position.set(0, 2.2, 0);
+    this.tractorGroup.add(this.comboFlashLight);
     this.scene.add(this.tractorGroup);
 
-    // 5. Waypoint / Quest Beacon Mesh
+    // 5. Waypoint / Quest Beacon Mesh & World Props Group
     this.initQuestBeacon();
+    this.scene.add(this.worldGroup);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -407,7 +490,63 @@ export class SnowPlowGameEngine {
     this.scene.add(this.questBeaconGroup);
   }
 
+  private clearWorldGroup() {
+    const sharedMats = new Set<THREE.Material>(Object.values(materials));
+    this.worldGroup.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry) {
+        mesh.geometry.dispose();
+      }
+      if (mesh.material) {
+        if (Array.isArray(mesh.material)) {
+          mesh.material.forEach((m) => {
+            if (!sharedMats.has(m)) m.dispose();
+          });
+        } else if (!sharedMats.has(mesh.material)) {
+          mesh.material.dispose();
+        }
+      }
+    });
+    this.worldGroup.clear();
+    this.landmarkMeshes.clear();
+    this.coupleMeshes.clear();
+    this.giftMeshes.clear();
+  }
+
   private initWorldEntities() {
+    this.clearWorldGroup();
+
+    const level = this.currentLevel;
+
+    // Configure Ground Texture & Snow Tint for this region
+    this.snowGrid.configureMapTheme(
+      level.theme.groundPattern,
+      level.theme.groundColor,
+      level.theme.snowTintHex
+    );
+
+    if (this.rimLight && this.atmosphere === 'twilight') {
+      this.rimLight.color.setHex(level.theme.rimLightHex);
+    }
+
+    // 0. Terrain Feature Decals (Frozen waterways, plazas, avenues, glades)
+    level.mapFeatures.forEach((zone) => {
+      const geo = new THREE.PlaneGeometry(zone.width, zone.depth);
+      geo.rotateX(-Math.PI / 2);
+      const isWater = zone.type === 'water';
+      const mat = new THREE.MeshStandardMaterial({
+        color: zone.colorHex,
+        roughness: isWater ? 0.14 : 0.72,
+        metalness: isWater ? 0.45 : 0.08,
+        emissive: isWater ? zone.colorHex : 0x000000,
+        emissiveIntensity: isWater ? 0.18 : 0,
+      });
+      const pad = new THREE.Mesh(geo, mat);
+      pad.position.set(zone.x, isWater ? 0.02 : 0.015, zone.z);
+      pad.receiveShadow = true;
+      this.worldGroup.add(pad);
+    });
+
     // 1. Natural Mountain / Pine Perimeter to avoid floating void box
     for (let i = 0; i < 48; i++) {
       const angle = (i / 48) * Math.PI * 2;
@@ -417,101 +556,110 @@ export class SnowPlowGameEngine {
       const pine = createSnowPine(1.2 + Math.random() * 0.7);
       pine.position.set(px, 0, pz);
       pine.rotation.y = Math.random() * Math.PI * 2;
-      this.scene.add(pine);
+      this.worldGroup.add(pine);
     }
 
-    // 2. Village Chalets
-    const chaletCoords = [
-      { x: -16, z: -8, rot: 0.3, color: 0x78350f },
-      { x: -28, z: 8, rot: 1.1, color: 0x92400e },
-      { x: -32, z: 28, rot: -0.4, color: 0x854d0e },
-      { x: 24, z: -22, rot: -1.2, color: 0x713f12 },
-      { x: 30, z: -6, rot: 2.8, color: 0x78350f },
-      { x: 26, z: 24, rot: 0.6, color: 0x9a3412 },
-      { x: -8, z: 34, rot: 3.1, color: 0x7c2d12 },
-      { x: 8, z: -30, rot: -0.2, color: 0x854d0e },
-    ];
-
-    chaletCoords.forEach((c) => {
+    // 2. Region Chalets & Streetlamps
+    level.props.chalets.forEach((c) => {
       const house = createChalet(c.color);
       house.position.set(c.x, 0, c.z);
       house.rotation.y = c.rot;
-      this.scene.add(house);
+      this.worldGroup.add(house);
 
-      // Add a couple streetlamps near houses
       const { group: lamp } = createStreetlamp();
       lamp.position.set(c.x + 3.6, 0, c.z + 3.6);
-      this.scene.add(lamp);
+      this.worldGroup.add(lamp);
     });
 
-    // 3. Scattered Festive Evergreens and Snowmen in gardens
-    const innerPines = [
-      { x: -10, z: 12, s: 0.9 },
-      { x: -6, z: -12, s: 1.1 },
-      { x: 18, z: 10, s: 1.0 },
-      { x: 6, z: 22, s: 0.8 },
-      { x: -18, z: -28, s: 1.3 },
-      { x: 22, z: -32, s: 0.9 },
-    ];
-    innerPines.forEach((p) => {
+    // 3. Scattered Festive Evergreens, Snowmen & Crystal Spires
+    level.props.pines.forEach((p) => {
       const pine = createSnowPine(p.s);
       pine.position.set(p.x, 0, p.z);
-      this.scene.add(pine);
+      this.worldGroup.add(pine);
     });
 
-    // Snowmen
-    const snowmanPositions = [
-      { x: -4, z: 8 },
-      { x: 16, z: -8 },
-      { x: -12, z: -6 },
-    ];
-    snowmanPositions.forEach((sp) => {
+    level.props.snowmen.forEach((sp) => {
       const sm = createSnowman();
       sm.position.set(sp.x, 0, sp.z);
       sm.rotation.y = Math.random() * Math.PI * 2;
-      this.scene.add(sm);
+      this.worldGroup.add(sm);
     });
 
-    // 4. Landmarks
-    const saved = loadGameProgress();
-    const savedClearedIds = new Set(saved?.clearedLandmarkIds || []);
-    const savedGiftIds = new Set(saved?.unlockedGiftIds || []);
+    if (level.props.crystals) {
+      level.props.crystals.forEach((cr) => {
+        const spire = createCrystalSpireCluster(cr.s);
+        spire.position.set(cr.x, 0, cr.z);
+        this.worldGroup.add(spire);
+      });
+    }
 
-    this.landmarks = LANDMARKS.map((lm) => ({
+    // 4. Region Landmarks & Saved Progress
+    const saved = loadGameProgress();
+    const levelSave = saved?.levelProgress?.[level.id];
+    const savedClearedIds = new Set(
+      levelSave
+        ? levelSave.clearedLandmarkIds || []
+        : level.id === 'valentine-valley'
+        ? saved?.clearedLandmarkIds || []
+        : []
+    );
+    const savedGiftIds = new Set(
+      levelSave
+        ? levelSave.unlockedGiftIds || []
+        : level.id === 'valentine-valley'
+        ? saved?.unlockedGiftIds || []
+        : []
+    );
+    this.completedQuestIds = levelSave
+      ? [...(levelSave.completedQuestIds || [])]
+      : level.id === 'valentine-valley'
+      ? [...(saved?.completedQuestIds || [])]
+      : [];
+
+    this.landmarks = level.landmarks.map((lm) => ({
       ...lm,
       cleared: savedClearedIds.has(lm.id),
     }));
+    this.hasTriggeredVictory = this.landmarks.length > 0 && this.landmarks.every((l) => l.cleared);
 
     this.landmarks.forEach((lm) => {
       let landmarkMesh: THREE.Group;
-      if (lm.id === 'town-square') {
+      if (lm.kind === 'tree' || lm.id === 'town-square') {
         landmarkMesh = createGrandSolsticeTree();
         const gazebo = createGazebo();
         gazebo.position.set(-6, 0, 4);
         landmarkMesh.add(gazebo);
-      } else if (lm.id === 'bakery') {
-        landmarkMesh = createChalet(0xa16207);
+      } else if (lm.kind === 'bakery' || lm.id === 'bakery') {
+        landmarkMesh = createChalet(level.theme.chaletColor);
         const { group: lamp } = createStreetlamp();
         lamp.position.set(3, 0, 3);
         landmarkMesh.add(lamp);
+      } else if (lm.kind === 'lighthouse') {
+        landmarkMesh = createLighthouse();
+      } else if (lm.kind === 'observatory') {
+        landmarkMesh = createObservatoryDome();
+      } else if (lm.kind === 'crystal') {
+        landmarkMesh = createCrystalSpireCluster(1.4);
+      } else if (lm.kind === 'fountain') {
+        landmarkMesh = createMarbleFountain();
       } else {
         landmarkMesh = createGazebo();
       }
 
       landmarkMesh.position.set(lm.x, 0, lm.z);
-      this.scene.add(landmarkMesh);
+      this.worldGroup.add(landmarkMesh);
       this.landmarkMeshes.set(lm.id, landmarkMesh);
 
       // Reunited couple
       const couple = createCoupleModel();
       couple.position.set(lm.x + 1.8, 0, lm.z + 1.8);
       couple.visible = lm.cleared;
-      this.scene.add(couple);
+      this.worldGroup.add(couple);
       this.coupleMeshes.set(lm.id, couple);
     });
 
-    // 5. Buried Romantic Collectibles
-    this.gifts = ROMANTIC_GIFTS.map((g) => ({
+    // 5. Buried Romantic Collectibles for this level
+    this.gifts = level.gifts.map((g) => ({
       ...g,
       collected: savedGiftIds.has(g.id),
     }));
@@ -519,9 +667,259 @@ export class SnowPlowGameEngine {
       const giftGroup = createCollectibleGift();
       giftGroup.position.set(g.x, 0.4, g.z);
       giftGroup.visible = !g.collected;
-      this.scene.add(giftGroup);
+      this.worldGroup.add(giftGroup);
       this.giftMeshes.set(g.id, giftGroup);
     });
+  }
+
+  private initDailyChallenge(isRollover: boolean = false) {
+    const { challenge, dayKey } = getDailyChallengeForDate();
+    this.dailyChallenge = challenge;
+    this.dailyDayKey = dayKey;
+
+    const saved = loadGameProgress();
+    const savedDaily = saved.dailyChallenge;
+    if (!isRollover && savedDaily && savedDaily.dayKey === dayKey && savedDaily.challengeId === challenge.id) {
+      this.dailyCompletedStepIds = [...(savedDaily.completedStepIds || [])];
+      this.dailyCompleted = Boolean(savedDaily.completed);
+    } else {
+      this.dailyCompletedStepIds = [];
+      this.dailyCompleted = false;
+      saveGameProgress({
+        dailyChallenge: {
+          dayKey,
+          challengeId: challenge.id,
+          completedStepIds: [],
+          completed: false,
+        },
+      });
+      if (isRollover) {
+        this.triggerMessage(`New Daily Romantic Challenge: "${challenge.title}" (+${challenge.rewardLetters} Letters)`);
+      }
+    }
+
+    this.buildDailyGuideMeshes();
+  }
+
+  private getDailyChallengeSteps(): DailyChallengeStep[] {
+    if (this.dailyChallenge.category === 'snow_pattern' && this.dailyChallenge.patternPoints) {
+      return this.dailyChallenge.patternPoints.map((pt) => ({
+        id: pt.id,
+        label: pt.label,
+        x: pt.x,
+        z: pt.z,
+        completed: this.dailyCompletedStepIds.includes(pt.id),
+      }));
+    }
+
+    const reqIds = this.dailyChallenge.requiredLandmarkIds || [];
+    const activeLandmarks = this.currentLevel.landmarks;
+    return reqIds
+      .map((lmId, idx) => {
+        const direct = activeLandmarks.find((l) => l.id === lmId);
+        if (direct) return direct;
+        const baseIdx = LANDMARKS.findIndex((l) => l.id === lmId);
+        return activeLandmarks[(baseIdx >= 0 ? baseIdx : idx) % activeLandmarks.length];
+      })
+      .filter((lm): lm is NonNullable<typeof lm> => Boolean(lm))
+      .map((lm) => ({
+        id: lm.id,
+        label: lm.name,
+        x: lm.x,
+        z: lm.z,
+        completed: this.dailyCompletedStepIds.includes(lm.id),
+      }));
+  }
+
+  private buildDailyGuideMeshes() {
+    if (this.dailyGuideGroup) {
+      this.scene.remove(this.dailyGuideGroup);
+      this.dailyGuideGroup.traverse((obj) => {
+        if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();
+        const mat = (obj as THREE.Mesh).material;
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+        else if (mat) mat.dispose();
+      });
+    }
+
+    this.dailyGuideGroup = new THREE.Group();
+    this.dailyStepMeshes.clear();
+
+    const steps = this.getDailyChallengeSteps();
+    if (this.dailyCompleted || steps.length === 0) {
+      this.dailyGuideGroup.visible = false;
+      this.scene.add(this.dailyGuideGroup);
+      return;
+    }
+
+    // For snow patterns, trace a subtle glowing rose-gold guide loop on the snow
+    if (this.dailyChallenge.category === 'snow_pattern' && steps.length >= 2) {
+      const linePts = steps.map((s) => new THREE.Vector3(s.x, 0.08, s.z));
+      if (this.dailyChallenge.patternName !== 'Infinity Waltz') {
+        linePts.push(new THREE.Vector3(steps[0].x, 0.08, steps[0].z));
+      }
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+      const lineMat = new THREE.LineBasicMaterial({
+        color: 0xf472b6,
+        transparent: true,
+        opacity: 0.45,
+      });
+      const guideLine = new THREE.Line(lineGeo, lineMat);
+      this.dailyGuideGroup.add(guideLine);
+    }
+
+    steps.forEach((step) => {
+      const markerGroup = new THREE.Group();
+      markerGroup.position.set(step.x, 0, step.z);
+      markerGroup.visible = !step.completed;
+
+      const ringGeo = new THREE.RingGeometry(1.5, 1.95, 28);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xfb7185,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.78,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.y = 0.09;
+      markerGroup.add(ring);
+
+      const gemGeo = new THREE.OctahedronGeometry(0.42, 0);
+      const gemMat = new THREE.MeshStandardMaterial({
+        color: 0xf43f5e,
+        emissive: 0xe11d48,
+        emissiveIntensity: 1.1,
+        roughness: 0.2,
+      });
+      const gem = new THREE.Mesh(gemGeo, gemMat);
+      gem.position.y = 2.4;
+      markerGroup.add(gem);
+
+      this.dailyGuideGroup.add(markerGroup);
+      this.dailyStepMeshes.set(step.id, markerGroup);
+    });
+
+    this.scene.add(this.dailyGuideGroup);
+  }
+
+  private getDailyChallengeStatus(): DailyChallengeStatus {
+    const { msUntilReset } = getDailyChallengeForDate();
+    const steps = this.getDailyChallengeSteps();
+    const completedCount = steps.filter((s) => s.completed).length;
+    return {
+      challenge: this.dailyChallenge,
+      dayKey: this.dailyDayKey,
+      msUntilReset,
+      steps,
+      completedCount,
+      totalCount: steps.length,
+      completed: this.dailyCompleted,
+    };
+  }
+
+  private updateDailyChallengeProgress(dt: number, bladeWorldX: number, bladeWorldZ: number) {
+    // Check 24h UTC rollover periodically
+    this.dailySyncTimer += dt;
+    if (this.dailySyncTimer >= 2.0) {
+      this.dailySyncTimer = 0;
+      if (getUtcDayKey() !== this.dailyDayKey) {
+        this.initDailyChallenge(true);
+        this.pushHUDUpdate();
+        return;
+      }
+    }
+
+    if (this.dailyCompleted) return;
+
+    // Animate visible step markers
+    const nowSec = performance.now() * 0.004;
+    let idx = 0;
+    this.dailyStepMeshes.forEach((group) => {
+      if (group.visible) {
+        const gem = group.children[1];
+        if (gem) {
+          gem.position.y = 2.4 + Math.sin(nowSec + idx * 0.8) * 0.25;
+          gem.rotation.y += 1.6 * dt;
+        }
+      }
+      idx++;
+    });
+
+    const steps = this.getDailyChallengeSteps();
+    let changed = false;
+
+    for (const step of steps) {
+      if (step.completed) continue;
+
+      let stepReached = false;
+      if (this.dailyChallenge.category === 'landmark_visit') {
+        const lm = this.currentLevel.landmarks.find((l) => l.id === step.id);
+        const visitRadius = (lm ? lm.radius : 6.5) + 1.5;
+        const dist = Math.hypot(step.x - this.posX, step.z - this.posZ);
+        stepReached = dist <= visitRadius;
+      } else {
+        const distTractor = Math.hypot(step.x - this.posX, step.z - this.posZ);
+        const distBlade = Math.hypot(step.x - bladeWorldX, step.z - bladeWorldZ);
+        stepReached = Math.min(distTractor, distBlade) <= 3.3 && Math.abs(this.speed) > 0.25;
+      }
+
+      if (stepReached) {
+        this.dailyCompletedStepIds.push(step.id);
+        const marker = this.dailyStepMeshes.get(step.id);
+        if (marker) marker.visible = false;
+        this.particles.emitRomanticHearts(step.x, 1.2, step.z, 12);
+        changed = true;
+      }
+    }
+
+    if (!changed) return;
+
+    const updatedSteps = this.getDailyChallengeSteps();
+    const doneCount = updatedSteps.filter((s) => s.completed).length;
+
+    if (doneCount >= updatedSteps.length && updatedSteps.length > 0) {
+      this.dailyCompleted = true;
+      if (this.dailyGuideGroup) this.dailyGuideGroup.visible = false;
+
+      this.loveLetters += this.dailyChallenge.rewardLetters;
+      this.addWinterPassXp(this.dailyChallenge.rewardPassXp);
+      const prevCount = loadGameProgress().dailyChallengesCompletedCount || 0;
+
+      saveGameProgress({
+        loveLetters: this.loveLetters,
+        dailyChallengesCompletedCount: prevCount + 1,
+        dailyChallenge: {
+          dayKey: this.dailyDayKey,
+          challengeId: this.dailyChallenge.id,
+          completedStepIds: [...this.dailyCompletedStepIds],
+          completed: true,
+        },
+      });
+
+      this.checkAchievement('daily_devotion');
+      synthAudio.playLandmarkReunion();
+      this.particles.emitRomanticHearts(this.posX, 1.8, this.posZ, 28);
+      this.cameraShakeIntensity = 0.25;
+      this.triggerMessage(
+        `Daily Challenge Complete: ${this.dailyChallenge.title}! (+${this.dailyChallenge.rewardLetters} Letters)`
+      );
+    } else {
+      synthAudio.playComboChime(3);
+      saveGameProgress({
+        dailyChallenge: {
+          dayKey: this.dailyDayKey,
+          challengeId: this.dailyChallenge.id,
+          completedStepIds: [...this.dailyCompletedStepIds],
+          completed: false,
+        },
+      });
+      this.triggerMessage(
+        `Daily Challenge (${doneCount}/${updatedSteps.length}): ${this.dailyChallenge.title}`
+      );
+    }
+
+    this.pushHUDUpdate();
   }
 
   private setupEventListeners() {
@@ -548,6 +946,8 @@ export class SnowPlowGameEngine {
           this.setGameState('PAUSED');
         } else if (this.gameState === 'PAUSED') {
           this.setGameState('PLAYING');
+        } else if (this.gameState === 'VICTORY') {
+          this.continueFreeRoam();
         }
       }
       if (e.code === 'KeyL') {
@@ -592,6 +992,20 @@ export class SnowPlowGameEngine {
         if (this.gameState === 'PLAYING') {
           this.setGameState('WINTER_PASS');
         } else if (this.gameState === 'WINTER_PASS') {
+          this.setGameState('PLAYING');
+        }
+      }
+      if (e.code === 'KeyC') {
+        if (this.gameState === 'PLAYING') {
+          this.setGameState('DAILY_CHALLENGE');
+        } else if (this.gameState === 'DAILY_CHALLENGE') {
+          this.setGameState('PLAYING');
+        }
+      }
+      if (e.code === 'KeyM') {
+        if (this.gameState === 'PLAYING' || this.gameState === 'TITLE') {
+          this.setGameState('LEVEL_SELECT');
+        } else if (this.gameState === 'LEVEL_SELECT') {
           this.setGameState('PLAYING');
         }
       }
@@ -766,14 +1180,26 @@ export class SnowPlowGameEngine {
     this.gameState = 'PLAYING';
     synthAudio.init();
     synthAudio.resume();
-    this.triggerMessage('Welcome to Valentine Valley! Clear the snowy roads & reunite the lovers!');
+    this.triggerMessage(`Welcome to ${this.currentLevel.name}! Clear the snowy roads & reunite the lovers!`);
   }
 
   public setGameState(state: GameState) {
+    if (state === 'DAILY_CHALLENGE' && getUtcDayKey() !== this.dailyDayKey) {
+      this.initDailyChallenge(true);
+    }
     this.gameState = state;
     if (state === 'PLAYING') {
       synthAudio.resume();
     }
+    this.pushHUDUpdate();
+  }
+
+  public continueFreeRoam() {
+    this.hasTriggeredVictory = true;
+    this.gameState = 'PLAYING';
+    synthAudio.init();
+    synthAudio.resume();
+    this.triggerMessage('Free Roam Mode: Keep plowing snow & discovering hidden gifts!');
     this.pushHUDUpdate();
   }
 
@@ -829,7 +1255,9 @@ export class SnowPlowGameEngine {
   }
 
   public startQuest(questId: string): boolean {
-    const quest = SOLSTICE_QUESTS.find((q) => q.id === questId);
+    const quest =
+      this.currentLevel.quests.find((q) => q.id === questId) ||
+      SOLSTICE_QUESTS.find((q) => q.id === questId);
     if (!quest) return false;
 
     this.activeQuest = {
@@ -976,13 +1404,106 @@ export class SnowPlowGameEngine {
     this.setWeather(next);
   }
 
+  public selectLevel(levelId: string): boolean {
+    const target = LEVEL_MAPS.find((l) => l.id === levelId);
+    if (!target || !this.unlockedLevelIds.includes(levelId)) return false;
+
+    this.saveProgressState();
+    this.currentLevel = target;
+
+    // Reset tractor & run state for the newly loaded map
+    this.posX = 0;
+    this.posZ = 0;
+    this.heading = Math.PI;
+    this.speed = 0;
+    this.steerAngle = 0;
+    this.boostFuel = 100;
+    this.isBoosting = false;
+    this.isPlowing = false;
+    this.comboLevel = 1;
+    this.comboTimer = 0;
+    this.comboClipTitle = null;
+    this.comboClipTimer = 0;
+    this.comboEncoreCount = 0;
+    this.snowClearedAccumulator = 0;
+    this.snowClearedPercent = 0;
+    this.activeQuest = null;
+    this.questBeaconGroup.visible = false;
+
+    this.tractorGroup.position.set(0, 0, 0);
+    this.tractorGroup.rotation.y = Math.PI;
+    this.tractorGroup.scale.set(1, 1, 1);
+    if (this.comboFlashLight) this.comboFlashLight.intensity = 0;
+
+    this.snowGrid.resetSnow();
+    this.particles.clearDriftBoostTrails();
+    this.snowTreads.clear();
+    this.driftTrailDistAcc = 0;
+    this.snowTreadDistAcc = 0.4;
+    this.initWorldEntities();
+    this.buildDailyGuideMeshes();
+    this.saveProgressState();
+
+    this.gameState = 'PLAYING';
+    synthAudio.init();
+    synthAudio.resume();
+    synthAudio.playUpgradeSound();
+    this.triggerMessage(`Deployed to Level ${target.number}: ${target.name} — ${target.subtitle}!`);
+    this.pushHUDUpdate();
+    return true;
+  }
+
+  public unlockLevel(levelId: string): boolean {
+    if (this.unlockedLevelIds.includes(levelId)) {
+      return this.selectLevel(levelId);
+    }
+    const target = LEVEL_MAPS.find((l) => l.id === levelId);
+    if (!target || this.loveLetters < target.unlockCostLetters) return false;
+
+    this.loveLetters -= target.unlockCostLetters;
+    this.unlockedLevelIds.push(levelId);
+    this.saveProgressState();
+    return this.selectLevel(levelId);
+  }
+
+  public advanceToNextLevel(): boolean {
+    const idx = LEVEL_MAPS.findIndex((l) => l.id === this.currentLevel.id);
+    if (idx < 0 || idx + 1 >= LEVEL_MAPS.length) return false;
+    const next = LEVEL_MAPS[idx + 1];
+    if (!this.unlockedLevelIds.includes(next.id)) {
+      this.unlockedLevelIds.push(next.id);
+    }
+    return this.selectLevel(next.id);
+  }
+
   private saveProgressState() {
-    saveGameProgress({
-      loveLetters: this.loveLetters,
-      upgrades: { ...this.upgrades },
+    const prev = loadGameProgress();
+    const levelProgress = { ...(prev.levelProgress || {}) };
+    levelProgress[this.currentLevel.id] = {
       clearedLandmarkIds: this.landmarks.filter((l) => l.cleared).map((l) => l.id),
       unlockedGiftIds: this.gifts.filter((g) => g.collected).map((g) => g.id),
       completedQuestIds: [...this.completedQuestIds],
+    };
+
+    saveGameProgress({
+      loveLetters: this.loveLetters,
+      upgrades: { ...this.upgrades },
+      clearedLandmarkIds:
+        this.currentLevel.id === 'valentine-valley'
+          ? this.landmarks.filter((l) => l.cleared).map((l) => l.id)
+          : prev.clearedLandmarkIds,
+      unlockedGiftIds:
+        this.currentLevel.id === 'valentine-valley'
+          ? this.gifts.filter((g) => g.collected).map((g) => g.id)
+          : prev.unlockedGiftIds,
+      completedQuestIds:
+        this.currentLevel.id === 'valentine-valley'
+          ? [...this.completedQuestIds]
+          : prev.completedQuestIds,
+      currentLevelId: this.currentLevel.id,
+      unlockedLevelIds: [...this.unlockedLevelIds],
+      completedLevelIds: [...this.completedLevelIds],
+      levelProgress,
       unlockedPaintIds: [...this.unlockedPaintIds],
       selectedPaintId: this.selectedPaintId,
       unlockedDecalIds: [...this.unlockedDecalIds],
@@ -1082,6 +1603,9 @@ export class SnowPlowGameEngine {
 
     if (this.gameState !== 'PLAYING') {
       synthAudio.updateVehicleAudio(0, false, false);
+      if (this.comboFlashLight && this.comboFlashLight.intensity > 0) {
+        this.comboFlashLight.intensity = 0;
+      }
       return;
     }
 
@@ -1105,7 +1629,10 @@ export class SnowPlowGameEngine {
     }
 
     const currentWeatherCond = WEATHER_CONDITIONS[this.currentWeather];
-
+    if (this.comboFlashLight && this.comboFlashLight.intensity > 0.01) {
+      this.comboFlashLight.intensity *= Math.pow(0.02, dt);
+      if (this.comboFlashLight.intensity < 0.05) this.comboFlashLight.intensity = 0;
+    }
     // 1. Process Inputs (Continuous Held Keys + Virtual Inputs)
     let throttle = 0;
     if (this.keysHeld['KeyW'] || this.keysHeld['ArrowUp']) throttle += 1;
@@ -1136,12 +1663,14 @@ export class SnowPlowGameEngine {
     const comboWindow = comboTier.statValue;
 
     // Boost consumption & replenishment
+    const wasBoosting = this.isBoosting;
     if (wantsBoost) {
       this.isBoosting = true;
       this.boostFuel = Math.max(0, this.boostFuel - 32 * dt);
       if (Math.random() < 0.15) synthAudio.playBoostStart();
     } else {
       this.isBoosting = false;
+      this.driftTrailDistAcc = 0;
       this.boostFuel = Math.min(100, this.boostFuel + 14 * dt);
     }
 
@@ -1174,7 +1703,8 @@ export class SnowPlowGameEngine {
 
     // 2.5 Tractor Kinematics Simulation
     const frictionMult = cond.frictionMultiplier;
-    const maxSpeed = (throttle >= 0 ? 12 : 6) * (this.isBoosting ? boostMultiplier : 1.0);
+    const snowPackFactor = this.isPlowing ? Math.max(0.84, 1 - (this.currentLevel.snowResistance - 1) * 0.25) : 1.0;
+    const maxSpeed = (throttle >= 0 ? 12 : 6) * (this.isBoosting ? boostMultiplier : 1.0) * snowPackFactor;
     const accelRate = (this.isBoosting ? 16 : 10) * (throttle < 0 ? 1 : Math.max(0.8, frictionMult));
     const frictionRate = 6 * frictionMult;
 
@@ -1250,6 +1780,56 @@ export class SnowPlowGameEngine {
       this.isBoosting
     );
 
+    // 2.75 Lingering & Gradually Settling 4-Wheel Snow Tread Marks
+    this.snowTreads.update(dt, cond.snowAccumulationRate);
+    if (Math.abs(this.speed) > 0.25) {
+      this.snowTreadDistAcc += Math.abs(this.speed) * dt;
+      if (this.snowTreadDistAcc >= 0.4) {
+        this.snowTreadDistAcc = 0;
+        this.snowTreads.stampVehicleTracks(
+          this.posX,
+          this.posZ,
+          this.heading,
+          this.steerAngle,
+          this.selectedDecalId,
+          this.currentLevel.theme.snowTintHex,
+          (wx, wz) => this.snowGrid.getSnowDepthAt(wx, wz)
+        );
+      }
+    } else {
+      this.snowTreadDistAcc = 0.4;
+    }
+
+    // 2.8 Heart-Shaped & Sparkling Tread Trail during Boost / Drift Boost
+    if (this.isBoosting && Math.abs(this.speed) > 1.0) {
+      const isDrifting = Math.abs(this.steerAngle) > 0.12;
+      const stepDist = isDrifting ? 0.36 : 0.48;
+      this.driftTrailDistAcc += Math.abs(this.speed) * dt;
+
+      if (!wasBoosting || this.driftTrailDistAcc >= stepDist) {
+        this.driftTrailDistAcc = 0;
+        const cosH = Math.cos(this.heading);
+        const sinH = Math.sin(this.heading);
+        // Rear wheels are at local (±0.85, -0.6)
+        const rearLX = this.posX + (-0.85) * cosH + (-0.6) * sinH;
+        const rearLZ = this.posZ - (-0.85) * sinH + (-0.6) * cosH;
+        const rearRX = this.posX + (0.85) * cosH + (-0.6) * sinH;
+        const rearRZ = this.posZ - (0.85) * sinH + (-0.6) * cosH;
+
+        this.particles.emitDriftBoostTrail(
+          rearLX,
+          rearLZ,
+          rearRX,
+          rearRZ,
+          this.heading,
+          isDrifting,
+          this.currentLevel.theme.accentColor
+        );
+        this.snowGrid.stampHeartTread(rearLX, rearLZ, this.heading);
+        this.snowGrid.stampHeartTread(rearRX, rearRZ, this.heading);
+      }
+    }
+
     // 3. Snow Plowing & Carving
     // Position of blade center ahead of tractor
     const bladeDistance = 1.8;
@@ -1280,6 +1860,16 @@ export class SnowPlowGameEngine {
         this.checkAchievement('first_tracks');
       }
 
+      // Combo audio clip title display timer
+      if (this.comboClipTimer > 0) {
+        this.comboClipTimer -= dt;
+        if (this.comboClipTimer <= 0) {
+          this.comboClipTimer = 0;
+          this.comboClipTitle = null;
+          this.pushHUDUpdate();
+        }
+      }
+
       // Combo management: continuous plowing sustains and escalates combo
       this.comboTimer = comboWindow;
       if (this.snowClearedAccumulator > 35 * this.comboLevel) {
@@ -1294,26 +1884,71 @@ export class SnowPlowGameEngine {
             this.checkAchievement('midnight_waltz');
           }
 
-          synthAudio.playComboChime(this.comboLevel);
-          this.particles.emitRomanticHearts(this.posX, 1.2, this.posZ, 8);
-          this.cameraShakeIntensity = 0.15;
+          if (this.comboLevel >= 3) {
+            this.comboClipTitle = synthAudio.playHighComboClip(this.comboLevel);
+            this.comboClipTimer = 2.6;
+          } else {
+            synthAudio.playComboChime(this.comboLevel);
+          }
+
+          const currentCombo = COMBO_LEVELS[this.comboLevel - 1];
+          this.particles.emitComboMilestoneBurst(
+            this.posX,
+            0.3,
+            this.posZ,
+            this.comboLevel,
+            currentCombo.color
+          );
+          this.comboFlashLight.color.set(currentCombo.color);
+          this.comboFlashLight.intensity = 4.5 + this.comboLevel * 0.6;
+          this.squashStretchY = 1.24;
+          this.cameraShakeIntensity = 0.14 + this.comboLevel * 0.025;
 
           // Gain love letters on combo progression with weather bonus multiplier
-          const currentCombo = COMBO_LEVELS[this.comboLevel - 1];
           const lettersGained = Math.round(5 * currentCombo.multiplier * currentWeatherCond.comboBonusMultiplier);
           this.loveLetters += lettersGained;
           this.addWinterPassXp(Math.round(15 * currentCombo.multiplier));
           saveGameProgress({ loveLetters: this.loveLetters });
           this.triggerMessage(`${currentCombo.title}! Combo x${currentCombo.multiplier.toFixed(1)} (+${lettersGained} Letters)`);
+        } else {
+          // Sustained Max Combo (Level 8): rotate encore romantic audio clips
+          const maxCombo = COMBO_LEVELS[COMBO_LEVELS.length - 1];
+          this.comboClipTitle = synthAudio.playHighComboClip(8, this.comboEncoreCount++);
+          this.comboClipTimer = 2.6;
+          this.particles.emitComboMilestoneBurst(this.posX, 0.3, this.posZ, 8, maxCombo.color);
+          this.comboFlashLight.color.set(maxCombo.color);
+          this.comboFlashLight.intensity = 8.0;
+          this.squashStretchY = 1.26;
+          this.cameraShakeIntensity = 0.2;
+          const encoreLetters = 25;
+          this.loveLetters += encoreLetters;
+          this.addWinterPassXp(60);
+          saveGameProgress({ loveLetters: this.loveLetters });
+          this.triggerMessage(`${this.comboClipTitle}! Max Combo Encore (+${encoreLetters} Letters)`);
         }
       }
     } else {
+      if (this.comboClipTimer > 0) {
+        this.comboClipTimer -= dt;
+        if (this.comboClipTimer <= 0) {
+          this.comboClipTimer = 0;
+          this.comboClipTitle = null;
+          this.pushHUDUpdate();
+        }
+      }
+
       // Decay combo timer when not actively plowing snow
       if (this.comboTimer > 0) {
         this.comboTimer -= dt;
         if (this.comboTimer <= 0) {
           if (this.comboLevel > 1) {
+            if (this.comboLevel >= 3) {
+              synthAudio.playComboFadeChime();
+            }
             this.comboLevel = 1;
+            this.comboEncoreCount = 0;
+            this.comboClipTitle = null;
+            this.comboClipTimer = 0;
             this.snowClearedAccumulator = 0;
             this.pushHUDUpdate();
           }
@@ -1409,11 +2044,6 @@ export class SnowPlowGameEngine {
             this.checkAchievement('keepsake_hunter');
           }
 
-          saveGameProgress({
-            unlockedGiftIds: this.gifts.filter((g) => g.collected).map((g) => g.id),
-            loveLetters: this.loveLetters,
-          });
-
           synthAudio.playGiftPickup();
           this.hitstopDuration = 0.06; // brief hitstop
           this.particles.emitRomanticHearts(gift.x, 1.0, gift.z, 20);
@@ -1452,13 +2082,30 @@ export class SnowPlowGameEngine {
       }
     });
 
-    // Check Victory Condition: All 4 landmarks cleared
-    if (allCleared && this.landmarks.length > 0) {
+    // Check Victory Condition: All landmarks cleared (trigger once per run)
+    if (allCleared && this.landmarks.length > 0 && !this.hasTriggeredVictory) {
+      this.hasTriggeredVictory = true;
+      if (!this.completedLevelIds.includes(this.currentLevel.id)) {
+        this.completedLevelIds.push(this.currentLevel.id);
+      }
+      const lvlIdx = LEVEL_MAPS.findIndex((l) => l.id === this.currentLevel.id);
+      const nextLvl = lvlIdx >= 0 && lvlIdx + 1 < LEVEL_MAPS.length ? LEVEL_MAPS[lvlIdx + 1] : null;
+      if (nextLvl && !this.unlockedLevelIds.includes(nextLvl.id)) {
+        this.unlockedLevelIds.push(nextLvl.id);
+      }
+      this.saveProgressState();
       this.gameState = 'VICTORY';
       this.checkAchievement('grand_savior');
       synthAudio.playLandmarkReunion();
-      this.triggerMessage('Grand Solstice Reached! The whole village is reunited in love!');
+      this.triggerMessage(
+        nextLvl
+          ? `${this.currentLevel.name} Cleared! ${nextLvl.name} is now unlocked!`
+          : `${this.currentLevel.name} Cleared! The entire solstice world shines in love!`
+      );
     }
+
+    // 6. Daily Romantic Challenge Tracking (24h Rotating)
+    this.updateDailyChallengeProgress(dt, bladeWorldX, bladeWorldZ);
 
     // Push periodically to HUD without overloading React
     const now = performance.now();
@@ -1551,6 +2198,7 @@ export class SnowPlowGameEngine {
       comboLevel: this.comboLevel,
       comboMultiplier: currentCombo.multiplier,
       comboTitle: currentCombo.title,
+      comboClipTitle: this.comboClipTitle,
       comboTimerProgress: this.comboTimer > 0 ? this.comboTimer / comboWindow : 0,
       boostPercent: Math.round(this.boostFuel),
       speedKmh: Math.round(Math.abs(this.speed) * 3.6),
@@ -1586,6 +2234,11 @@ export class SnowPlowGameEngine {
       winterPassLevel: currentLevel,
       claimedPassTierIds: [...this.claimedPassTierIds],
       unclaimedPassRewardsCount: unclaimedCount,
+      dailyChallenge: this.getDailyChallengeStatus(),
+      currentLevel: this.currentLevel,
+      unlockedLevelIds: [...this.unlockedLevelIds],
+      completedLevelIds: [...this.completedLevelIds],
+      availableQuests: this.currentLevel.quests,
     });
   }
 
@@ -1608,6 +2261,7 @@ export class SnowPlowGameEngine {
       comboLevel: this.comboLevel,
       comboMultiplier: currentCombo.multiplier,
       comboTitle: currentCombo.title,
+      comboClipTitle: this.comboClipTitle,
       comboTimerProgress: this.comboTimer > 0 ? this.comboTimer / comboWindow : 0,
       boostPercent: Math.round(this.boostFuel),
       speedKmh: Math.round(Math.abs(this.speed) * 3.6),
@@ -1643,6 +2297,11 @@ export class SnowPlowGameEngine {
       winterPassLevel: currentLevel,
       claimedPassTierIds: [...this.claimedPassTierIds],
       unclaimedPassRewardsCount: unclaimedCount,
+      dailyChallenge: this.getDailyChallengeStatus(),
+      currentLevel: this.currentLevel,
+      unlockedLevelIds: [...this.unlockedLevelIds],
+      completedLevelIds: [...this.completedLevelIds],
+      availableQuests: this.currentLevel.quests,
     };
   }
 
@@ -1669,24 +2328,61 @@ export class SnowPlowGameEngine {
     this.speed = 0;
     this.steerAngle = 0;
     this.boostFuel = 100;
+    this.isBoosting = false;
+    this.isPlowing = false;
     this.comboLevel = 1;
     this.comboTimer = 0;
+    this.comboClipTitle = null;
+    this.comboClipTimer = 0;
+    this.comboEncoreCount = 0;
     this.snowClearedAccumulator = 0;
     this.snowClearedPercent = 0;
+    this.blizzardContinuousTimer = 0;
+    this.hitstopDuration = 0;
+    this.cameraShakeIntensity = 0;
+    this.squashStretchY = 1;
+    this.hasTriggeredVictory = false;
 
-    // Reset landmarks & gifts
+    // Reset tractor visual transform
+    this.tractorGroup.position.set(0, 0, 0);
+    this.tractorGroup.rotation.y = Math.PI;
+    this.tractorGroup.scale.set(1, 1, 1);
+    if (this.comboFlashLight) this.comboFlashLight.intensity = 0;
+
+    // Clear active dispatch quest if any
+    this.activeQuest = null;
+    this.questBeaconGroup.visible = false;
+
+    // Replenish fresh snow blanket & mathematical depth grid
+    this.snowGrid.resetSnow();
+    this.particles.clearDriftBoostTrails();
+    this.snowTreads.clear();
+    this.driftTrailDistAcc = 0;
+    this.snowTreadDistAcc = 0.4;
+
+    // Reset landmarks & gifts (restore original coordinates for magnet-pulled gifts)
     this.landmarks.forEach((l) => {
       l.cleared = false;
       const c = this.coupleMeshes.get(l.id);
       if (c) c.visible = false;
     });
+    this.gifts = this.currentLevel.gifts.map((g) => ({
+      ...g,
+      collected: false,
+      revealed: false,
+    }));
     this.gifts.forEach((g) => {
-      g.collected = false;
       const m = this.giftMeshes.get(g.id);
-      if (m) m.visible = false;
+      if (m) {
+        m.position.set(g.x, 0.4, g.z);
+        m.visible = false;
+      }
     });
 
+    this.saveProgressState();
     this.gameState = 'PLAYING';
+    synthAudio.init();
+    synthAudio.resume();
     this.triggerMessage('Fresh snow has fallen! Clear the pathways once more!');
     this.pushHUDUpdate();
   }
@@ -1699,6 +2395,7 @@ export class SnowPlowGameEngine {
 
     this.snowGrid.dispose();
     this.particles.dispose();
+    this.snowTreads.dispose();
     this.renderer.dispose();
     synthAudio.stopAmbientMusic();
 
